@@ -1,0 +1,165 @@
+version: '3.8'
+
+services:
+  # --- Service 1: Zookeeper (Inchangé) ---
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.4.0
+    container_name: zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - bigdata-net
+
+  # --- Service 2: Kafka (Inchangé) ---
+  kafka:
+    image: confluentinc/cp-kafka:7.4.0
+    container_name: kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+    networks:
+      - bigdata-net
+
+  # --- Service 3: HDFS Namenode (Le Maître du Data Lake) ---
+  namenode:
+    image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
+    container_name: namenode
+    environment:
+      - CLUSTER_NAME=test
+      - HDFS_CONF_dfs_permissions_enabled=false # Désactive les permissions strictes pour faciliter le TP
+    env_file:
+      - ./hadoop.env
+    ports:
+      - "9870:9870" # Port pour l'interface Web HDFS
+      - "9000:9000"
+    networks:
+      - bigdata-net
+
+  # --- Service 4: HDFS Datanode (Le Stockage) ---
+  datanode:
+    image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
+    container_name: datanode
+    environment:
+      SERVICE_PRECONDITION: "namenode:9870"
+    env_file:
+      - ./hadoop.env
+    networks:
+      - bigdata-net
+
+  # --- Service 5: Traffic Generator (Producer) (Inchangé) ---
+  traffic-generator:
+    build: ./producer
+    container_name: traffic-generator
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BROKER: kafka:29092
+    networks:
+      - bigdata-net
+
+  # --- Service 6: Traffic Consumer (HDFS Writer) ---
+  traffic-consumer:
+    build: ./consumer
+    container_name: traffic-consumer
+    depends_on:
+      - kafka
+      - namenode
+    environment:
+      KAFKA_BROKER: kafka:29092
+      HDFS_NAMENODE: http://namenode:9870
+    networks:
+      - bigdata-net
+  # ... (Zookeeper, Kafka, Namenode, Datanode, Generator, Consumer restent inchangés) ...
+
+  # --- Service 7: Spark Master ---
+  spark-master:
+    image: bde2020/spark-master:3.1.1-hadoop3.2
+    container_name: spark-master
+    ports:
+      - "8080:8080" # Interface Web
+      - "7077:7077" # Port maître
+    environment:
+      - INIT_DAEMON_STEP=setup_spark
+      - "CORE_CONF_fs_defaultFS=hdfs://namenode:9000" # Connexion HDFS automatique
+    env_file:
+      - ./hadoop.env
+    networks:
+      - bigdata-net
+
+  # --- Service 8: Spark Worker ---
+  spark-worker:
+    image: bde2020/spark-worker:3.1.1-hadoop3.2
+    container_name: spark-worker
+    depends_on:
+      - spark-master
+    ports:
+      - "8081:8081"
+    environment:
+      - "SPARK_MASTER=spark://spark-master:7077"
+      - "CORE_CONF_fs_defaultFS=hdfs://namenode:9000"
+    env_file:
+      - ./hadoop.env
+    networks:
+      - bigdata-net
+    volumes:
+       - ./processing:/app/processing # Montage du code
+  # ... (Vos services précédents inchangés) ...
+
+  # --- Service 9: Base de données pour Dashboard (PostgreSQL) ---
+  postgres:
+    image: postgres:13
+    container_name: postgres
+    environment:
+      POSTGRES_USER: smartcity
+      POSTGRES_PASSWORD: smartpassword
+      POSTGRES_DB: traffic_db
+    ports:
+      - "5432:5432"
+    networks:
+      - bigdata-net
+
+  # --- Service 10: Visualisation (Grafana) ---
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    depends_on:
+      - postgres
+    ports:
+      - "3000:3000"
+    networks:
+      - bigdata-net
+  # ... (Services précédents inchangés) ...
+
+  # --- Service 11: Orchestrateur (Airflow) ---
+  airflow:
+    build: ./airflow  # Utilise notre Dockerfile personnalisé
+    container_name: airflow
+    restart: always
+    user: root  # Nécessaire pour accéder au socket Docker
+    environment:
+      - AIRFLOW__CORE__EXECUTOR=SequentialExecutor
+      - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=sqlite:////opt/airflow/airflow.db
+      - AIRFLOW__CORE__LOAD_EXAMPLES=False
+      - AIRFLOW__WEBSERVER__SECRET_KEY=secret_key_smart_city
+    ports:
+      - "8085:8080" # On utilise 8085 pour éviter les conflits (Spark est déjà sur 8080)
+    volumes:
+      - ./dags:/opt/airflow/dags            # Montage du DAG
+      - /var/run/docker.sock:/var/run/docker.sock # Montage du socket Docker (Le lien magique)
+    command: bash -c "airflow db init && airflow users create --username admin --firstname Admin --lastname User --role Admin --email admin@example.com --password admin && airflow webserver & airflow scheduler"
+    networks:
+      - bigdata-net
+
+networks:
+  bigdata-net:
+    driver: bridge
